@@ -1,5 +1,6 @@
 const express = require('express');
 const { MongoClient } = require('mongodb');
+const axios = require('axios');
 const cors = require('cors');
 require('dotenv').config();
 
@@ -14,6 +15,38 @@ app.use(express.json());
 let db;
 let collection;
 
+// Helper function to generate embeddings using OpenAI API
+async function generateEmbedding(inputText) {
+    const url = 'https://api.openai.com/v1/embeddings';
+    const openai_key = process.env.OPENAI_API_KEY;
+    
+    if (!openai_key) {
+        throw new Error('OPENAI_API_KEY environment variable is not set');
+    }
+    
+    try {
+        const response = await axios.post(url, {
+            input: inputText,
+            model: "text-embedding-3-small"
+        }, {
+            headers: {
+                'Authorization': `Bearer ${openai_key}`,
+                'Content-Type': 'application/json'
+            }
+        });
+        
+        if (response.status === 200) {
+            return response.data.data[0].embedding;
+        } else {
+            throw new Error(`Failed to receive embedding. Status code: ${response.status}`);
+        }
+    } catch (error) {
+        console.error('❌ OpenAI API error:', error.response?.data || error.message);
+        throw new Error(`OpenAI embedding generation failed: ${error.response?.data?.error?.message || error.message}`);
+    }
+}
+
+// MongoDB connection
 async function connectToMongoDB() {
     try {
         const client = new MongoClient(process.env.MONGODB_URI);
@@ -114,7 +147,7 @@ app.post('/hybrid-search', async (req, res) => {
         const { 
             query_vector, 
             query_text, 
-            limit = process.env.DEFAULT_LIMIT,
+            limit = 100,
             vector_weight = 0.5,
             text_weight = 0.5,
             filter = {},
@@ -141,17 +174,31 @@ app.post('/hybrid-search', async (req, res) => {
         
         console.log(`🔍 Performing hybrid search - Vector weight: ${vectorWeight}, Text weight: ${textWeight}, Limit: ${searchLimit}`);
         
+        // Generate embedding from text if no vector provided but text is available
+        let finalQueryVector = query_vector;
+        if (!query_vector && query_text) {
+            console.log(`🤖 Generating embedding for text query: "${query_text}"`);
+            try {
+                finalQueryVector = await generateEmbedding(query_text);
+                console.log(`✅ Generated embedding with ${finalQueryVector.length} dimensions`);
+            } catch (error) {
+                console.error('❌ Failed to generate embedding:', error.message);
+                // Continue without vector search if embedding generation fails
+                finalQueryVector = null;
+            }
+        }
+        
         // Build pipelines for hybrid search
         const pipelines = {};
         
-        // Vector search pipeline (if vector provided)
-        if (query_vector) {
+        // Vector search pipeline (if vector provided or generated)
+        if (finalQueryVector) {
             pipelines.vectorPipeline = [
                 {
                     $vectorSearch: {
                         index: "vector_search_inventario",
                         path: "embedding",
-                        queryVector: query_vector,
+                        queryVector: finalQueryVector,
                         numCandidates: searchLimit * 10,
                         limit: searchLimit,
                         filter: filter
@@ -186,14 +233,14 @@ app.post('/hybrid-search', async (req, res) => {
         let vectorResults = [];
         let textResults = [];
         
-        // Execute vector search if provided
-        if (query_vector) {
+        // Execute vector search if provided or generated
+        if (finalQueryVector) {
             vectorResults = await collection.aggregate([
                 {
                     $vectorSearch: {
                         index: "vector_search_inventario",
                         path: "embedding",
-                        queryVector: query_vector,
+                        queryVector: finalQueryVector,
                         numCandidates: searchLimit * 10,
                         limit: searchLimit,
                         filter: filter
@@ -329,15 +376,16 @@ app.post('/hybrid-search', async (req, res) => {
             count: results.length,
             limit: searchLimit,
             search_info: {
-                vector_search: !!query_vector,
+                vector_search: !!finalQueryVector,
                 text_search: !!query_text,
                 vector_weight: vectorWeight,
                 text_weight: textWeight,
-                vector_dimension: query_vector ? query_vector.length : null,
+                vector_dimension: finalQueryVector ? finalQueryVector.length : null,
                 search_fields: search_fields,
                 filter_applied: Object.keys(filter).length > 0,
+                embedding_generated: !query_vector && !!finalQueryVector,
                 indexes_used: {
-                    vector: query_vector ? "vector_search_inventario" : null,
+                    vector: finalQueryVector ? "vector_search_inventario" : null,
                     text: query_text ? "text_search_inventario" : null
                 }
             }
@@ -485,6 +533,7 @@ async function startServer() {
         console.log('');
         console.log('Available endpoints:');
         console.log(`  POST /vector-search - Vector similarity search`);
+        console.log(`  POST /hybrid-search - Hybrid search with auto-embedding`);
         console.log(`  GET  /search?q=query - Text search`);
         console.log(`  GET  /health - Health check`);
         console.log(`  GET  /stats - Database statistics`);
